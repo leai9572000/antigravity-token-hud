@@ -1,0 +1,274 @@
+/**
+ * Token HUD — read-only Antigravity sidecar.
+ *
+ * UI location: Antigravity App's Auxiliary Pane (SIDECAR_UI_ENTRYPOINT_AUX_PANE).
+ * Data:
+ *   - usage / cache / speed: local transcript.jsonl
+ *   - context window max: Antigravity local RPC (StreamAgentStateUpdates)
+ *   - Gemini pool quota: Antigravity local RPC (RetrieveUserQuotaSummary)
+ *
+ * No writes to Antigravity data, no external network calls, no persistent
+ * secrets. The CSRF token stays in process memory only.
+ */
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { SidecarApp, Response } from 'sidecar_sdk';
+import { summarizeTranscriptText } from './stats.mjs';
+import { mapQuota, rpcJson, streamContextWindowUsage } from './rpc.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const CONVERSATION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
+
+const app = new SidecarApp();
+
+function normalizeConversationId(value) {
+  return typeof value === 'string' && CONVERSATION_RE.test(value) ? value : null;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Locate Antigravity app data and its transcripts                           */
+/* ------------------------------------------------------------------------- */
+
+let dirsCache = { key: '', at: 0, dirs: [] };
+
+function appDataDirs() {
+  const key = `${process.env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR || ''}\0${process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || ''}`;
+  if (dirsCache.key === key && Date.now() - dirsCache.at < 30_000) return dirsCache.dirs;
+
+  const found = new Set();
+  const add = (dir) => {
+    if (typeof dir === 'string' && dir && existsSync(join(dir, 'brain'))) found.add(dir);
+  };
+
+  add(process.env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR);
+
+  const exeData = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (exeData) {
+    // <appData>/sidecar_data/<plugin>/<sidecar>/data/... ; the app data root
+    // is the directory that owns sidecar_data.
+    let dir = exeData;
+    for (let depth = 0; depth < 12 && dir && dir !== dirname(dir); depth += 1) {
+      if (dir.split(/[\\/]/).includes('sidecar_data')) {
+        add(dirname(dir));
+        break;
+      }
+      dir = dirname(dir);
+    }
+  }
+
+  // Always also consider the standard location (covers standalone testing).
+  add(join(homedir(), '.gemini', 'antigravity'));
+  try {
+    for (const name of readdirSync(join(homedir(), '.gemini'))) add(join(homedir(), '.gemini', name));
+  } catch {
+    /* no ~/.gemini */
+  }
+
+  const dirs = [...found];
+  dirsCache = { key, at: Date.now(), dirs };
+  return dirs;
+}
+
+function transcriptPath(conversationId) {
+  for (const appData of appDataDirs()) {
+    const candidate = join(appData, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function latestConversationId() {
+  let best = null;
+  for (const appData of appDataDirs()) {
+    const brain = join(appData, 'brain');
+    let entries;
+    try {
+      entries = readdirSync(brain, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !CONVERSATION_RE.test(entry.name)) continue;
+      const file = join(brain, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+      try {
+        const info = statSync(file);
+        if (!best || info.mtimeMs > best.mtimeMs) best = { id: entry.name, mtimeMs: info.mtimeMs };
+      } catch {
+        /* this conversation has no transcript yet */
+      }
+    }
+  }
+  return best ? best.id : null;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Transcript metrics with a tiny mtime/size cache                           */
+/* ------------------------------------------------------------------------- */
+
+const transcriptCache = new Map(); // conversationId -> { key, value }
+
+function readTranscriptMetrics(conversationId) {
+  const file = transcriptPath(conversationId);
+  if (!file) return { found: false };
+  let info;
+  try {
+    info = statSync(file);
+  } catch {
+    return { found: false };
+  }
+  const key = `${info.size}:${info.mtimeMs}`;
+  const cached = transcriptCache.get(conversationId);
+  if (cached && cached.key === key) return cached.value;
+
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    return { found: false, error: `读取会话记录失败: ${error && error.message ? error.message : error}` };
+  }
+  const value = summarizeTranscriptText(text);
+  transcriptCache.set(conversationId, { key, value });
+  if (transcriptCache.size > 40) {
+    const oldest = transcriptCache.keys().next().value;
+    transcriptCache.delete(oldest);
+  }
+  return value;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Host RPC caches: quota and context window max                             */
+/* ------------------------------------------------------------------------- */
+
+let quotaCache = { at: 0, value: null };
+let quotaPending = null;
+
+async function getQuota() {
+  const fresh = quotaCache.value && Date.now() - quotaCache.at < 30_000;
+  if (fresh) return quotaCache.value;
+  if (quotaPending) return quotaPending;
+  quotaPending = (async () => {
+    try {
+      // A fresh object is deliberately returned: mapQuota only keeps known fields.
+      const raw = await rpcJson('RetrieveUserQuotaSummary', {}, 8000);
+      const value = mapQuota(raw);
+      quotaCache = { at: Date.now(), value };
+      return value;
+    } catch (error) {
+      const value = {
+        ok: false,
+        error: 'Gemini 额度暂时读不到（本地接口不可用或未登录）',
+        detail: error && error.message ? error.message : String(error),
+      };
+      // Do not overwrite a good snapshot with an error; retry sooner instead.
+      if (quotaCache.value && quotaCache.value.ok && Date.now() - quotaCache.at < 120_000) return quotaCache.value;
+      quotaCache = { at: Date.now(), value };
+      return value;
+    } finally {
+      quotaPending = null;
+    }
+  })();
+  return quotaPending;
+}
+
+const contextCache = new Map(); // conversationId -> { at, model, max }
+const contextPending = new Map();
+
+async function getContextMax(conversationId, model) {
+  const hit = contextCache.get(conversationId);
+  if (hit && hit.model === model && Date.now() - hit.at < 60_000) return hit.max;
+  if (contextPending.has(conversationId)) return contextPending.get(conversationId);
+
+  const pending = (async () => {
+    try {
+      const usage = await streamContextWindowUsage(conversationId);
+      const max = usage && Number.isFinite(usage.maxContextTokens) && usage.maxContextTokens > 0 ? usage.maxContextTokens : null;
+      contextCache.set(conversationId, { at: Date.now(), model, max });
+      return max;
+    } catch {
+      // Keep a previous value for the same model, if one exists.
+      if (hit && hit.model === model) return hit.max;
+      contextCache.set(conversationId, { at: Date.now(), model, max: null });
+      return null;
+    } finally {
+      contextPending.delete(conversationId);
+    }
+  })();
+  contextPending.set(conversationId, pending);
+  return pending;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Web UI + API                                                              */
+/* ------------------------------------------------------------------------- */
+
+app.page('/', () => readFileSync(join(__dirname, 'ui.html'), 'utf8'));
+
+const STATIC = {
+  '/ui.css': ['ui.css', 'text/css; charset=utf-8'],
+  '/ui.js': ['ui.js', 'application/javascript; charset=utf-8'],
+};
+for (const [route, [file, contentType]] of Object.entries(STATIC)) {
+  app.api(route, () => new Response(readFileSync(join(__dirname, file), 'utf8'), { contentType }), 'GET');
+}
+
+app.api('/api/stats', async (data) => {
+  const explicit = normalizeConversationId(data && data.conversationId);
+  const conversationId = explicit || normalizeConversationId(app.config.conversationId) || latestConversationId();
+  const quota = await getQuota();
+
+  if (!conversationId) {
+    return {
+      ok: true,
+      found: false,
+      conversationId: null,
+      quota,
+      generatedAt: new Date().toISOString(),
+      message: '还没有可读取的会话记录。',
+    };
+  }
+
+  const metrics = readTranscriptMetrics(conversationId);
+  if (!metrics.found) {
+    return {
+      ok: true,
+      found: false,
+      conversationId,
+      quota,
+      generatedAt: new Date().toISOString(),
+      message: '这个会话暂时没有 transcript 记录。',
+    };
+  }
+
+  const maxTokens = await getContextMax(conversationId, metrics.model);
+  const usedTokens = metrics.lastCall ? metrics.lastCall.contextTokens : null;
+
+  return {
+    ok: true,
+    found: true,
+    conversationId,
+    model: metrics.model,
+    calls: metrics.calls,
+    lastCall: metrics.lastCall,
+    totals: metrics.totals,
+    speed: metrics.speed,
+    updatedAt: metrics.updatedAt,
+    context: {
+      usedTokens,
+      maxTokens,
+      usedFraction: usedTokens !== null && maxTokens ? Math.min(1, usedTokens / maxTokens) : null,
+    },
+    quota,
+    generatedAt: new Date().toISOString(),
+  };
+}, 'GET');
+
+app.api('/api/health', () => ({ ok: true }), 'GET');
+
+console.log(
+  `[token-hud] starting; conversationEnv=${process.env.ANTIGRAVITY_CONVERSATION_ID ? 'set' : 'missing'}; ` +
+  `lsAddress=${process.env.ANTIGRAVITY_LS_ADDRESS ? 'set' : 'fallback'}; appDataDirs=${JSON.stringify(appDataDirs())}`,
+);
+
+await app.run();

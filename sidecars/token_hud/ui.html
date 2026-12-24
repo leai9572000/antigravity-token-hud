@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Token HUD</title>
+  <link rel="stylesheet" href="/ui.css">
+  <script src="/preload.js"></script>
+</head>
+<body>
+  <main id="app" class="app" data-state="loading">
+    <header class="top">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#token-hud-g)"/>
+          <path d="M15 41a17 17 0 0 1 34 0" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" opacity=".5"/>
+          <path d="M15 41a17 17 0 0 1 24-15.4" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+          <path d="M32 41l9-12" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/>
+          <circle cx="32" cy="41" r="3.2" fill="#fff"/>
+          <defs>
+            <linearGradient id="token-hud-g" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#4f8cff"/>
+              <stop offset="1" stop-color="#8f5bff"/>
+            </linearGradient>
+          </defs>
+        </svg>
+        <span class="brand-name">TOKEN HUD</span>
+      </div>
+      <span id="live" class="live"><i class="dot" aria-hidden="true"></i><span id="live-text">连接中</span></span>
+    </header>
+
+    <div id="empty" class="empty hidden" role="status">
+      <p id="empty-title">还没有可读取的会话</p>
+      <p id="empty-note">在 Antigravity 里开始一轮对话后，这里会自动出现数据。</p>
+    </div>
+
+    <div id="content" class="content">
+      <section class="card hero" aria-label="上下文">
+        <div class="hero-head">
+          <span class="eyebrow">上下文</span>
+          <span id="context-pct" class="hero-pct">—</span>
+        </div>
+        <div class="hero-value">
+          <span id="context-used">—</span>
+          <span class="hero-max">/ <span id="context-max">—</span></span>
+        </div>
+        <div id="context-bar" class="bar" role="progressbar" aria-label="上下文占用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="context-fill" class="bar-fill"></div>
+        </div>
+        <div class="hero-foot">
+          <span id="context-note" class="note">最近一次调用</span>
+          <span id="model" class="model" title="">—</span>
+        </div>
+      </section>
+
+      <section class="grid" aria-label="核心指标">
+        <div class="metric">
+          <div class="label">输出速度</div>
+          <div class="value"><span id="speed">—</span><span class="unit">tok/s</span></div>
+          <div id="speed-sub" class="sub">—</div>
+        </div>
+        <div class="metric">
+          <div class="label">缓存命中率</div>
+          <div class="value"><span id="cache">—</span></div>
+          <div id="cache-sub" class="sub">—</div>
+        </div>
+        <div class="metric">
+          <div class="label">Token 用量</div>
+          <div class="value"><span id="tokens">—</span></div>
+          <div id="tokens-sub" class="sub">—</div>
+        </div>
+        <div class="metric">
+          <div class="label">调用次数</div>
+          <div class="value"><span id="calls">—</span></div>
+          <div class="sub">当前会话</div>
+        </div>
+      </section>
+
+      <section class="card quota" aria-label="Gemini 额度">
+        <div class="section-head">
+          <span class="eyebrow">GEMINI 池子</span>
+          <span id="quota-stamp" class="mini">—</span>
+        </div>
+        <div id="quota-rows"></div>
+        <div id="quota-note" class="note"></div>
+      </section>
+
+      <div class="foot">
+        <span id="session" class="mono" title="">会话 —</span>
+        <span id="updated">—</span>
+      </div>
+    </div>
+  </main>
+  <script src="/ui.js"></script>
+</body>
+</html>
