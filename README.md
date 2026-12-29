@@ -4,7 +4,7 @@
 
 > 社区插件，非 Google 官方出品。仅支持 Antigravity App 的**全局**插件（右侧辅助栏）。
 >
-> **状态**：v0.2.1 · 仅在 macOS / Antigravity App 2.43.0 实测；Windows 安装步骤未实测。
+> **状态**：v0.2.2 · 已在 macOS 与 Windows 11 / Antigravity App 实测。
 
 一个给 Google Antigravity 桌面 App 用的**只读**插件：在右侧辅助栏（Auxiliary Pane）实时显示当前对话的：
 
@@ -81,7 +81,7 @@ agy plugin install https://github.com/leai9572000/antigravity-token-hud
 2. 左侧 **Plugins → Installed** → 找到 **Token HUD · 缓存、速度与额度** → **Enable**。首次启用若出现 sidecar 权限确认，按界面提示允许。
 3. 在右侧辅助栏（Auxiliary Pane）的 `＋` 菜单里选 **Token HUD**；开启后每 2 秒自动刷新。
 
-> 实测环境：macOS + Antigravity App 2.43.0。Windows 的复制/启用步骤未实测，欢迎反馈。
+> 实测环境：macOS + Windows 11。
 
 ## 文件结构
 
@@ -117,6 +117,7 @@ antigravity-token-hud/
 - **Gemini 额度**：调用本机 Antigravity RPC `RetrieveUserQuotaSummary`，取 `Gemini Models` 组的 `5h` 与 `weekly` 两个 bucket。显示的是“剩余 `remainingFraction`”和“已用 `1 - remainingFraction`”。额度接口 30 秒缓存一次。
 - **本机用量 / 周额度**：扫描所有本地会话的 transcript，只统计 Gemini Models 组（`gemini-*`、Orchestrator、`flash-worker`）的 `PLANNER_RESPONSE`，按公开 API 标准价（USD / 1M tokens）把 token 折算成等值美元。Antigravity 的额度按 token 成本消耗，因此：
   - 周额度估算 = 当前额度周期（官方 weekly `resetTime` 往前 7 天）的本机花费 ÷ 官方 weekly 已用比例。官方已用不足 1% 时不更新估算，不足 5% 标“粗估”。
+  - **多设备 / 历史缺失自动识别与增量校准**：同一账号在多台设备（如 Mac + Windows）切换使用或清理过本地对话记录时，本机 transcript 仅覆盖周期内的一部分花费，直接用“本机花费 ÷ 官方已用比例”会严重低估周额度并高估今日/本周占比。插件会结合 5 小时与每周额度的一致性以及额度跳变观测自动识别历史缺失，停用整周期反推，并在本机产生新用量触发额度刷新时改用**增量校准**（`Δ本机花费 ÷ Δ官方周额度已用比例`，并过滤其它设备同时活跃导致的低斜率区间），校准完成后标记为“增量校准”。
   - 今日 = 本机时区的自然日（00:00 至今）；本周 = 本机时区的自然周（周一 00:00 至今，周日结束）。两个累计都**不随**官方额度重置清零，周内额度多次重置时本周累计可以超过 100%。
   - 官方周额度刷新、已用不足 1% 或额度接口暂时读不到时，沿用上次保存在 sidecar 数据目录 `weekly-quota-cap.json` 的有效周额度估算，避免今日/本周占比突然清零或显示 `—`。
   - 只用本机 transcript 估算；清理对话记录会让本机花费变少，其它设备使用同一账号时也没有计入，所以这两个百分比是估算值，不是官方账单。

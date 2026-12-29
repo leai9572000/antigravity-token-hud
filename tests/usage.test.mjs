@@ -1,14 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FIVE_HOUR_MS,
+  SETTLE_MS,
   WEEK_MS,
   buildLocalQuotaUsage,
+  detectIncompleteCycle,
+  estimateDeltaCap,
   parseUsageTranscriptText,
   priceForModel,
   quotaGroupOfModel,
   startOfLocalDay,
   startOfLocalWeek,
   summarizeLocalUsage,
+  updateCycleTracker,
 } from '../sidecars/token_hud/usage.mjs';
 
 const step = (overrides = {}) => ({
@@ -345,4 +350,256 @@ test('startOfLocalWeek returns Monday midnight', () => {
   assert.equal(date.getSeconds(), 0);
   assert.equal(date.getMilliseconds(), 0);
   assert.ok(start <= now && now - start < 7 * 24 * 60 * 60 * 1000);
+});
+
+test('detectIncompleteCycle flags a second device joining mid-cycle and spares complete single-device history', () => {
+  const cycleStart = Date.parse('2026-12-28T01:22:51Z');
+  const fiveHourStart = Date.parse('2026-12-29T12:33:15Z');
+
+  // Second device (Win11): 23.55% weekly used, only 3.2% 5h used, zero prior local spend.
+  assert.equal(
+    detectIncompleteCycle({
+      usedWeekly: 0.2355,
+      used5h: 0.032,
+      fiveHourStart,
+      cycleStart,
+      priorTo5hCostUsd: 0,
+      in5hSettledCostUsd: 0.38,
+    }),
+    true,
+  );
+
+  // Partial second device: $0.50 prior on Win11 + $0.50 settled in 5h (50% prior),
+  // whereas at least (23.55 - 3.2) / 23.55 = 86.4% had to come before the 5h window.
+  assert.equal(
+    detectIncompleteCycle({
+      usedWeekly: 0.2355,
+      used5h: 0.032,
+      fiveHourStart,
+      cycleStart,
+      priorTo5hCostUsd: 0.5,
+      in5hSettledCostUsd: 0.5,
+    }),
+    true,
+  );
+
+  // Single device (Mac): $8.73 prior + $0.38 in 5h (95.8% prior) -> complete.
+  assert.equal(
+    detectIncompleteCycle({
+      usedWeekly: 0.2355,
+      used5h: 0.032,
+      fiveHourStart,
+      cycleStart,
+      priorTo5hCostUsd: 8.73,
+      in5hSettledCostUsd: 0.38,
+    }),
+    false,
+  );
+
+  // Single device bursting in the last 5h (used5h >= usedWeekly) -> complete.
+  assert.equal(
+    detectIncompleteCycle({
+      usedWeekly: 0.1,
+      used5h: 0.25,
+      fiveHourStart,
+      cycleStart,
+      priorTo5hCostUsd: 1,
+      in5hSettledCostUsd: 3,
+    }),
+    false,
+  );
+});
+
+test('updateCycleTracker and estimateDeltaCap calibrate the true weekly cap across multi-device jumps', () => {
+  const resetAt = '2027-01-04T01:22:51.000Z';
+  const t0 = Date.parse('2026-12-29T13:00:00Z');
+
+  // Boot mid-conversation (recent local call within SETTLE_MS): anchor starts unsettled.
+  let res = updateCycleTracker(null, {
+    resetAt,
+    usedFraction: 0.2255,
+    cycleCostUsd: 0.38,
+    lastCallAt: t0 - 30_000,
+    fetchedAt: t0,
+    now: t0,
+  });
+  assert.equal(res.changed, true);
+  assert.equal(res.tracker.last.settled, false);
+
+  // First quota jump establishes a clean synchronized anchor without recording a biased sample.
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.2355,
+    cycleCostUsd: 0.43,
+    lastCallAt: t0 + 10_000,
+    fetchedAt: t0 + 15_000,
+    now: t0 + 15_000,
+  });
+  assert.equal(res.tracker.last.settled, true);
+  assert.equal(res.tracker.samples.length, 0);
+
+  // Another device uses 5% while this machine sits idle (cost stays 0.43): skipped & flagged.
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.2855,
+    cycleCostUsd: 0.43,
+    lastCallAt: t0 + 10_000,
+    fetchedAt: t0 + 600_000,
+    now: t0 + 600_000,
+  });
+  assert.equal(res.tracker.otherDevice, true);
+  assert.equal(res.tracker.samples.length, 0);
+
+  // Local-only intervals on this machine (true weekly cap = $40), plus one mixed-device interval.
+  // Step 1: +0.01 used, +$0.50 local (lag +$0.10)
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.2955,
+    cycleCostUsd: 0.93,
+    lastCallAt: t0 + 900_000,
+    fetchedAt: t0 + 900_000,
+    now: t0 + 900_000,
+  });
+  // Step 2: +0.01 used, +$0.30 local (lag catches up -> sum of step 1+2 = $0.80 / 0.02 = $40)
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.3055,
+    cycleCostUsd: 1.23,
+    lastCallAt: t0 + 1_200_000,
+    fetchedAt: t0 + 1_200_000,
+    now: t0 + 1_200_000,
+  });
+  // Step 3: mixed-device interval (+0.05 used, only +$0.40 local -> $8/cap outlier)
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.3555,
+    cycleCostUsd: 1.63,
+    lastCallAt: t0 + 1_500_000,
+    fetchedAt: t0 + 1_500_000,
+    now: t0 + 1_500_000,
+  });
+  // Step 4: local-only (+0.02 used, +$0.80 local)
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.3755,
+    cycleCostUsd: 2.43,
+    lastCallAt: t0 + 1_800_000,
+    fetchedAt: t0 + 1_800_000,
+    now: t0 + 1_800_000,
+  });
+
+  const est = estimateDeltaCap(res.tracker);
+  assert.equal(est.ready, true);
+  assert.equal(est.sampleCount, 3);
+  assert.ok(Math.abs(est.capUsd - 40) < 1e-9);
+  assert.equal(est.rough, false); // 0.04 >= ROUGH_DELTA_CAP_USED (0.02)
+});
+
+test('buildLocalQuotaUsage rejects bogus whole-cycle cap on second device and switches to delta cap once ready', () => {
+  const now = Date.parse('2026-12-29T13:05:00Z');
+  const dayStart = Date.parse('2026-12-28T16:00:00Z');
+  const weekStart = Date.parse('2026-12-27T16:00:00Z');
+  const resetAt = '2027-01-04T01:22:51.000Z';
+  const quota = {
+    ok: true,
+    gemini: {
+      buckets: [
+        { window: 'weekly', id: 'gemini-weekly', remainingFraction: 0.7645, resetTime: resetAt },
+        { window: '5h', id: 'gemini-5h', remainingFraction: 0.968, resetTime: new Date(now + FIVE_HOUR_MS - 30 * 60_000).toISOString() },
+      ],
+    },
+  };
+  const calls = [
+    { at: now - 5 * 60_000, group: 'gemini', inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, costUsd: 0.4 },
+  ];
+
+  // Even if an old v0.2.1 run saved a poisoned $1.70 cap for this exact cycle, discard it.
+  const waiting = buildLocalQuotaUsage({
+    quota,
+    calls,
+    now,
+    dayStart,
+    weekStart,
+    knownCap: { usd: 1.7, rough: false, source: 'cycle', resetAt },
+  });
+  assert.equal(waiting.incompleteCycle, true);
+  assert.equal(waiting.estimated, false);
+  assert.equal(waiting.reason, 'incomplete-local-history');
+  assert.ok(Math.abs(waiting.today.costUsd - 0.4) < 1e-9);
+
+  // Once a settled delta sample arrives ($0.40 / 0.01 = $40), report 1.0% instead of 23.6%.
+  const tracker = {
+    resetAt,
+    otherDevice: false,
+    last: { used: 0.2455, costUsd: 0.8, settled: true, at: new Date(now).toISOString() },
+    samples: [{ deltaUsed: 0.01, deltaCostUsd: 0.4, at: new Date(now).toISOString() }],
+  };
+  const calibrated = buildLocalQuotaUsage({
+    quota,
+    calls,
+    now,
+    dayStart,
+    weekStart,
+    knownCap: { usd: 1.7, rough: false, source: 'cycle', resetAt },
+    tracker,
+  });
+  assert.equal(calibrated.estimated, true);
+  assert.equal(calibrated.capSource, 'delta');
+  assert.equal(calibrated.rough, true);
+  assert.ok(Math.abs(calibrated.capUsd - 40) < 1e-9);
+  assert.ok(Math.abs(calibrated.todayShare - 0.01) < 1e-9);
+  assert.ok(Math.abs(calibrated.weekShare - 0.01) < 1e-9);
+
+  // A valid saved cap from a *previous* cycle is still respected while waiting for deltas.
+  const fromPrevCycle = buildLocalQuotaUsage({
+    quota,
+    calls,
+    now,
+    dayStart,
+    weekStart,
+    knownCap: { usd: 38.7, rough: false, source: 'cycle', resetAt: '2026-12-28T01:22:51.000Z' },
+  });
+  assert.equal(fromPrevCycle.estimated, true);
+  assert.equal(fromPrevCycle.capSource, 'saved');
+  assert.ok(Math.abs(fromPrevCycle.capUsd - 38.7) < 1e-9);
+
+  // High-tier plan (e.g. ~$330 weekly cap): a single 0.37% local delta ($1.23) is enough to start rough calibration.
+  const ultraTracker = {
+    resetAt,
+    otherDevice: false,
+    last: { used: 0.2392, costUsd: 1.66, settled: true, at: new Date(now).toISOString() },
+    samples: [{ deltaUsed: 0.003685, deltaCostUsd: 1.228, at: new Date(now).toISOString() }],
+  };
+  const ultraOut = buildLocalQuotaUsage({ quota, calls, now, dayStart, weekStart, tracker: ultraTracker });
+  assert.equal(ultraOut.estimated, true);
+  assert.equal(ultraOut.capSource, 'delta');
+  assert.equal(ultraOut.rough, true);
+  assert.ok(ultraOut.capUsd > 330 && ultraOut.capUsd < 336);
+  assert.ok(ultraOut.todayShare < 0.002);
+});
+
+test('quiet startup settles tracker immediately without discarding the first quota tick', () => {
+  const resetAt = '2027-01-04T01:22:51.000Z';
+  const t0 = Date.parse('2026-12-29T13:00:00Z');
+  let res = updateCycleTracker(null, {
+    resetAt,
+    usedFraction: 0.2,
+    cycleCostUsd: 0.5,
+    lastCallAt: t0 - SETTLE_MS - 60_000,
+    fetchedAt: t0,
+    now: t0,
+  });
+  assert.equal(res.tracker.last.settled, true);
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.215,
+    cycleCostUsd: 1.1,
+    lastCallAt: t0 + 120_000,
+    fetchedAt: t0 + 180_000,
+    now: t0 + 180_000,
+  });
+  assert.equal(res.tracker.samples.length, 1);
+  const est = estimateDeltaCap(res.tracker);
+  assert.equal(est.ready, true);
+  assert.ok(Math.abs(est.capUsd - 40) < 1e-9);
 });

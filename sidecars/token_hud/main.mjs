@@ -13,12 +13,18 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { summarizeTranscriptText } from './stats.mjs';
 import { mapQuota, rpcJson, streamContextWindowUsage } from './rpc.mjs';
-import { buildLocalQuotaUsage, parseUsageTranscriptText } from './usage.mjs';
+import {
+  WEEK_MS,
+  buildLocalQuotaUsage,
+  parseUsageTranscriptText,
+  summarizeLocalUsage,
+  updateCycleTracker,
+} from './usage.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONVERSATION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
@@ -59,9 +65,9 @@ function appDataDirs() {
   if (exeData) {
     // <appData>/sidecar_data/<plugin>/<sidecar>/data/... ; the app data root
     // is the directory that owns sidecar_data.
-    let dir = exeData;
+    let dir = resolve(exeData);
     for (let depth = 0; depth < 12 && dir && dir !== dirname(dir); depth += 1) {
-      if (dir.split(/[\\/]/).includes('sidecar_data')) {
+      if (basename(dir) === 'sidecar_data') {
         add(dirname(dir));
         break;
       }
@@ -244,9 +250,9 @@ function usageTranscriptFiles() {
   return files;
 }
 
-function readLocalUsageCalls(now = Date.now()) {
+function readLocalUsageCalls(now = Date.now(), force = false) {
   const dirsKey = appDataDirs().join('\0');
-  if (usageCache.dirsKey === dirsKey && now - usageCache.at < USAGE_TTL_MS) return usageCache.calls;
+  if (!force && usageCache.dirsKey === dirsKey && now - usageCache.at < USAGE_TTL_MS) return usageCache.calls;
 
   const live = new Set();
   const calls = [];
@@ -274,7 +280,7 @@ function readLocalUsageCalls(now = Date.now()) {
   return calls;
 }
 
-const QUOTA_CAP_VERSION = 1;
+const QUOTA_CAP_VERSION = 2;
 const QUOTA_CAP_FILE = 'weekly-quota-cap.json';
 let quotaCapState = null;
 
@@ -289,13 +295,16 @@ function quotaCapFilePath() {
 
 function loadQuotaCapState() {
   if (quotaCapState) return quotaCapState;
-  quotaCapState = { version: QUOTA_CAP_VERSION, caps: {} };
+  quotaCapState = { version: QUOTA_CAP_VERSION, caps: {}, trackers: {} };
   const file = quotaCapFilePath();
   if (!file) return quotaCapState;
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.caps && typeof parsed.caps === 'object' && !Array.isArray(parsed.caps)) {
-      quotaCapState = { version: QUOTA_CAP_VERSION, caps: parsed.caps };
+    if (parsed && typeof parsed === 'object') {
+      const caps = parsed.caps && typeof parsed.caps === 'object' && !Array.isArray(parsed.caps) ? parsed.caps : {};
+      const trackers =
+        parsed.trackers && typeof parsed.trackers === 'object' && !Array.isArray(parsed.trackers) ? parsed.trackers : {};
+      quotaCapState = { version: QUOTA_CAP_VERSION, caps, trackers };
     }
   } catch {
     /* First run or unreadable cache: start empty. */
@@ -317,20 +326,55 @@ function saveQuotaCapState() {
 }
 
 function rememberQuotaCap(local) {
-  if (!local || local.capSource !== 'cycle' || !(local.capUsd > 0)) return;
+  if (!local) return;
   const state = loadQuotaCapState();
   const id = local.bucketId || 'gemini-weekly';
   const previous = state.caps[id];
-  if (previous && Number.isFinite(previous.capUsd) && previous.capUsd > 0 && !previous.rough && local.rough) return;
+
+  // Purge a poisoned whole-cycle cap saved during this exact incomplete cycle.
+  if (
+    local.incompleteCycle &&
+    previous &&
+    previous.source !== 'delta' &&
+    local.resetAt &&
+    previous.resetAt === local.resetAt &&
+    local.capSource !== 'delta'
+  ) {
+    delete state.caps[id];
+    saveQuotaCapState();
+    return;
+  }
+
+  if ((local.capSource !== 'cycle' && local.capSource !== 'delta') || !(local.capUsd > 0)) return;
+  const previousPoisoned = Boolean(
+    local.incompleteCycle &&
+    previous &&
+    previous.source !== 'delta' &&
+    local.resetAt &&
+    previous.resetAt === local.resetAt,
+  );
+  if (
+    !previousPoisoned &&
+    previous &&
+    Number.isFinite(previous.capUsd) &&
+    previous.capUsd > 0 &&
+    !previous.rough &&
+    local.rough
+  ) {
+    return;
+  }
   const changed =
+    previousPoisoned ||
     !previous ||
     !Number.isFinite(previous.capUsd) ||
     Math.abs(previous.capUsd - local.capUsd) > Math.max(0.05, previous.capUsd * 0.005) ||
-    Boolean(previous.rough) !== Boolean(local.rough);
+    Boolean(previous.rough) !== Boolean(local.rough) ||
+    previous.source !== local.capSource;
   if (!changed) return;
   state.caps[id] = {
     capUsd: local.capUsd,
     rough: Boolean(local.rough),
+    source: local.capSource,
     resetAt: local.resetAt,
     usedFraction: local.usedFraction,
     updatedAt: new Date().toISOString(),
@@ -344,12 +388,52 @@ function getLocalQuotaUsage(quota, now = Date.now()) {
     ? quota.gemini.buckets
     : [];
   const weekly = buckets.find((bucket) => bucket && bucket.window === 'weekly');
-  const id = weekly ? (weekly.id || weekly.bucketId || '') : '';
+  const id = (weekly && (weekly.id || weekly.bucketId)) || 'gemini-weekly';
+  const prevTracker = state.trackers[id] || null;
+  const usedNow =
+    weekly && Number.isFinite(weekly.remainingFraction)
+      ? 1 - Math.min(1, Math.max(0, weekly.remainingFraction))
+      : null;
+  const fractionChanged =
+    usedNow !== null &&
+    (!prevTracker || !prevTracker.last || Math.abs(usedNow - prevTracker.last.used) > 1e-6);
+
+  const calls = readLocalUsageCalls(now, fractionChanged);
+
+  let tracker = prevTracker;
+  const parsedReset = weekly ? Date.parse(typeof weekly.resetTime === 'string' ? weekly.resetTime : '') : NaN;
+  const resetMs = Number.isFinite(parsedReset) ? parsedReset : null;
+  const resetAt = resetMs !== null ? new Date(resetMs).toISOString() : null;
+  const cycleStart = resetMs !== null ? resetMs - WEEK_MS : null;
+  const fetchedMs = quota && typeof quota.fetchedAt === 'string' ? Date.parse(quota.fetchedAt) : NaN;
+
+  if (quota && quota.ok === true && weekly && usedNow !== null && resetMs !== null && resetMs > now) {
+    const cycleSummary = summarizeLocalUsage(calls, { now, dayStart: NaN, weekStart: NaN, cycleStart, group: 'gemini' });
+    const updated = updateCycleTracker(prevTracker, {
+      resetAt,
+      usedFraction: usedNow,
+      cycleCostUsd: cycleSummary.cycle.costUsd,
+      lastCallAt: cycleSummary.cycleLastAt,
+      fetchedAt: Number.isFinite(fetchedMs) ? fetchedMs : now,
+      now,
+    });
+    tracker = updated.tracker;
+    if (updated.changed && tracker) {
+      state.trackers[id] = tracker;
+      saveQuotaCapState();
+    }
+  }
+
   const saved = (id && state.caps[id]) || state.caps['gemini-weekly'] || state.caps[Object.keys(state.caps)[0]];
   const knownCap = saved && Number.isFinite(saved.capUsd) && saved.capUsd > 0
-    ? { usd: saved.capUsd, rough: Boolean(saved.rough) }
+    ? {
+        usd: saved.capUsd,
+        rough: Boolean(saved.rough),
+        source: typeof saved.source === 'string' ? saved.source : 'cycle',
+        resetAt: typeof saved.resetAt === 'string' ? saved.resetAt : null,
+      }
     : null;
-  const local = buildLocalQuotaUsage({ quota, calls: readLocalUsageCalls(now), now, knownCap });
+  const local = buildLocalQuotaUsage({ quota, calls, now, knownCap, tracker });
   rememberQuotaCap(local);
   return local;
 }

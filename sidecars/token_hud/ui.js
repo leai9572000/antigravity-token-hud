@@ -198,6 +198,7 @@
   }
 
   const USAGE_HINT = '今日按自然日、本周按自然周累计；额度重置不清零。清理对话记录后，额度计算会不准确。';
+  const INCOMPLETE_HINT = '检测到本周期含其它设备用量或历史记录缺失，已停用整周期反推，正在等待本机用量变化完成增量校准。';
 
   function usageReason(reason) {
     switch (reason) {
@@ -215,6 +216,8 @@
         return '本周官方已用不足 1%';
       case 'no-local-week-usage':
         return '本机本周暂无记录';
+      case 'incomplete-local-history':
+        return '等待本机增量校准';
       case 'no-cap-yet':
         return '还没有可用的周额度估算';
       default:
@@ -233,8 +236,8 @@
     const todaySub = $('usage-today-sub');
     const weekSub = $('usage-week-sub');
 
-    note.textContent = USAGE_HINT;
-    note.title = '今日按自然日、本周按周一至今累计，不随额度重置清零；按本机对话记录折算 API 等值花费估算，清理对话记录或使用其它设备时会有偏差。';
+    note.textContent = info.reason === 'incomplete-local-history' ? INCOMPLETE_HINT : USAGE_HINT;
+    note.title = '今日按自然日、本周按周一至今累计，不随额度重置清零；按本机对话记录折算 API 等值花费估算，多设备共用账号或清理对话记录时会自动切换为本机增量校准。';
 
     const estimated = info.estimated === true && typeof info.capUsd === 'number' && Number.isFinite(info.capUsd);
     if (!estimated) {
@@ -246,8 +249,13 @@
       return;
     }
 
-    const savedNote = info.capSource === 'saved' ? ' · 沿用上次' : '';
-    stamp.textContent = `周额度 ≈ ${fmtUsd(info.capUsd)}${savedNote}${info.rough ? ' · 粗估' : ''}`;
+    const sourceNote =
+      info.capSource === 'saved'
+        ? ' · 沿用上次'
+        : info.capSource === 'delta'
+          ? ' · 增量校准'
+          : '';
+    stamp.textContent = `周额度 ≈ ${fmtUsd(info.capUsd)}${sourceNote}${info.rough ? ' · 粗估' : ''}`;
     todayPct.textContent = sharePct(info.todayShare);
     weekPct.textContent = sharePct(info.weekShare);
     todaySub.textContent = `本机 ${fmtUsd(today.costUsd)}`;
