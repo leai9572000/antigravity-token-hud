@@ -7,10 +7,11 @@
  *   - context window max: Antigravity local RPC (StreamAgentStateUpdates)
  *   - Gemini pool quota: Antigravity local RPC (RetrieveUserQuotaSummary)
  *
- * No writes to Antigravity data, no external network calls, no persistent
- * secrets. The CSRF token stays in process memory only.
+ * No writes to Antigravity session/transcript data, no external network calls,
+ * no persistent secrets. Only a tiny weekly-quota cap cache is written into
+ * the sidecar's own data directory. The CSRF token stays in memory only.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -264,8 +265,83 @@ function readLocalUsageCalls(now = Date.now()) {
   return calls;
 }
 
+const QUOTA_CAP_VERSION = 1;
+const QUOTA_CAP_FILE = 'weekly-quota-cap.json';
+let quotaCapState = null;
+
+function quotaCapFilePath() {
+  const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (typeof dataDir === 'string' && dataDir) return join(dataDir, QUOTA_CAP_FILE);
+  const appData = appDataDirs()[0];
+  return appData
+    ? join(appData, 'sidecar_data', 'antigravity-token-hud', 'token_hud', 'data', QUOTA_CAP_FILE)
+    : null;
+}
+
+function loadQuotaCapState() {
+  if (quotaCapState) return quotaCapState;
+  quotaCapState = { version: QUOTA_CAP_VERSION, caps: {} };
+  const file = quotaCapFilePath();
+  if (!file) return quotaCapState;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.caps && typeof parsed.caps === 'object' && !Array.isArray(parsed.caps)) {
+      quotaCapState = { version: QUOTA_CAP_VERSION, caps: parsed.caps };
+    }
+  } catch {
+    /* First run or unreadable cache: start empty. */
+  }
+  return quotaCapState;
+}
+
+function saveQuotaCapState() {
+  const file = quotaCapFilePath();
+  if (!file || !quotaCapState) return;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}.tmp`;
+    writeFileSync(temp, `${JSON.stringify(quotaCapState, null, 2)}\n`, 'utf8');
+    renameSync(temp, file);
+  } catch {
+    /* Keep the in-memory estimate if the data directory is not writable. */
+  }
+}
+
+function rememberQuotaCap(local) {
+  if (!local || local.capSource !== 'cycle' || !(local.capUsd > 0)) return;
+  const state = loadQuotaCapState();
+  const id = local.bucketId || 'gemini-weekly';
+  const previous = state.caps[id];
+  const changed =
+    !previous ||
+    !Number.isFinite(previous.capUsd) ||
+    Math.abs(previous.capUsd - local.capUsd) > Math.max(0.05, previous.capUsd * 0.005) ||
+    Boolean(previous.rough) !== Boolean(local.rough);
+  if (!changed) return;
+  state.caps[id] = {
+    capUsd: local.capUsd,
+    rough: Boolean(local.rough),
+    resetAt: local.resetAt,
+    usedFraction: local.usedFraction,
+    updatedAt: new Date().toISOString(),
+  };
+  saveQuotaCapState();
+}
+
 function getLocalQuotaUsage(quota, now = Date.now()) {
-  return buildLocalQuotaUsage({ quota, calls: readLocalUsageCalls(now), now });
+  const state = loadQuotaCapState();
+  const buckets = quota && quota.ok === true && quota.gemini && Array.isArray(quota.gemini.buckets)
+    ? quota.gemini.buckets
+    : [];
+  const weekly = buckets.find((bucket) => bucket && bucket.window === 'weekly');
+  const id = weekly ? (weekly.id || weekly.bucketId || '') : '';
+  const saved = (id && state.caps[id]) || state.caps['gemini-weekly'] || state.caps[Object.keys(state.caps)[0]];
+  const knownCap = saved && Number.isFinite(saved.capUsd) && saved.capUsd > 0
+    ? { usd: saved.capUsd, rough: Boolean(saved.rough) }
+    : null;
+  const local = buildLocalQuotaUsage({ quota, calls: readLocalUsageCalls(now), now, knownCap });
+  rememberQuotaCap(local);
+  return local;
 }
 
 /* ------------------------------------------------------------------------- */

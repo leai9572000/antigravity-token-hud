@@ -7,13 +7,15 @@
  * quota reading. Everything here is pure: no file or network access.
  *
  * The weekly quota has no published dollar value. We derive it from the
- * current cycle's local cost and the official used fraction:
+ * current quota cycle's local cost and the official used fraction:
  *
  *   weeklyCapUsd ~= localCostSinceCycleStart / (1 - remainingFraction)
  *
- * The cycle start is the official weekly reset time minus seven days. When the
- * reset time moves (the weekly quota refreshed), the local sum only includes
- * calls after the new cycle start, so the counters recalculate automatically.
+ * The official quota cycle only calibrates that cap. The displayed "today"
+ * and "this week" sums are calendar windows in the machine timezone (today
+ * from local midnight; the week from Monday 00:00), so an Antigravity quota
+ * reset does not clear them. When the current cycle has too little official
+ * signal, the caller can pass the last saved cap.
  */
 
 export const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -150,15 +152,25 @@ export function startOfLocalDay(nowMs = Date.now()) {
   return date.getTime();
 }
 
+/** Start of the local calendar week, Monday 00:00 (machine timezone). */
+export function startOfLocalWeek(nowMs = Date.now()) {
+  const date = new Date(nowMs);
+  date.setHours(0, 0, 0, 0);
+  const offset = (date.getDay() + 6) % 7; // Sunday = 6, Monday = 0
+  date.setDate(date.getDate() - offset);
+  return date.getTime();
+}
+
 /**
  * Sum priced and unpriced calls for one model group.
  * @param {Array<object>} calls parsed calls from all transcripts
- * @param {{ now: number, dayStart: number, cycleStart: number, group?: string }} options
+ * @param {{ now: number, dayStart: number, weekStart: number, cycleStart: number, group?: string }} options
  */
-export function summarizeLocalUsage(calls, { now, dayStart, cycleStart, group = 'gemini' }) {
+export function summarizeLocalUsage(calls, { now, dayStart, weekStart, cycleStart, group = 'gemini' }) {
   const summary = {
     group,
     today: emptyBucket(),
+    week: emptyBucket(),
     cycle: emptyBucket(),
     pricedCalls: 0,
     unpricedCalls: 0,
@@ -172,6 +184,7 @@ export function summarizeLocalUsage(calls, { now, dayStart, cycleStart, group = 
     }
     summary.pricedCalls += 1;
     if (Number.isFinite(dayStart) && call.at >= dayStart) addCall(summary.today, call);
+    if (Number.isFinite(weekStart) && call.at >= weekStart) addCall(summary.week, call);
     if (Number.isFinite(cycleStart) && call.at >= cycleStart) addCall(summary.cycle, call);
   }
   return summary;
@@ -182,75 +195,121 @@ function iso(ms) {
 }
 
 function unavailable(base, reason) {
-  return { ...base, ok: false, estimated: false, reason };
+  return { ...base, ok: false, estimated: false, capSource: null, reason };
 }
 
 /**
  * Build the local-usage-vs-weekly-quota snapshot shown below the Gemini quota.
  *
- * @param {{ quota: object, calls: Array<object>, now?: number, dayStart?: number }} options
+ * `today` is the local calendar day and `week` is the local calendar week
+ * (Monday 00:00 → now). Neither is tied to Antigravity's quota resets. Only
+ * the weekly quota cap is derived from the official quota cycle; `knownCap`
+ * is the last saved cap and is used when the current cycle has too little
+ * signal (for example right after a quota reset).
+ *
+ * @param {{ quota: object, calls: Array<object>, now?: number, dayStart?: number, weekStart?: number, knownCap?: { usd: number, rough?: boolean } | null }} options
  */
-export function buildLocalQuotaUsage({ quota, calls, now = Date.now(), dayStart = startOfLocalDay(now) }) {
+export function buildLocalQuotaUsage({
+  quota,
+  calls,
+  now = Date.now(),
+  dayStart = startOfLocalDay(now),
+  weekStart = startOfLocalWeek(now),
+  knownCap = null,
+}) {
   const base = {
     ok: false,
     estimated: false,
     group: 'gemini',
     bucketId: '',
     dayStart: iso(dayStart),
+    weekStart: iso(weekStart),
     cycleStart: null,
     resetAt: null,
     remainingFraction: null,
     usedFraction: null,
     today: emptyBucket(),
+    week: emptyBucket(),
     cycle: emptyBucket(),
     pricedCalls: 0,
     unpricedCalls: 0,
+    capSource: null,
     reason: 'no-quota',
   };
 
-  if (!quota || quota.ok !== true) return unavailable(base, 'no-quota');
-  const buckets = quota.gemini && Array.isArray(quota.gemini.buckets) ? quota.gemini.buckets : [];
-  const weekly = buckets.find((bucket) => bucket && bucket.window === 'weekly');
-  if (!weekly) return unavailable(base, 'no-weekly-bucket');
-
-  const remainingFraction = Number.isFinite(weekly.remainingFraction)
+  const quotaOk = Boolean(quota && quota.ok === true);
+  const buckets = quotaOk && quota.gemini && Array.isArray(quota.gemini.buckets) ? quota.gemini.buckets : [];
+  const weekly = buckets.find((bucket) => bucket && bucket.window === 'weekly') || null;
+  const bucketId = weekly ? (weekly.id || weekly.bucketId || '') : '';
+  const remainingFraction = weekly && Number.isFinite(weekly.remainingFraction)
     ? Math.min(1, Math.max(0, weekly.remainingFraction))
     : null;
   const usedFraction = remainingFraction === null ? null : 1 - remainingFraction;
-  const resetMs = Date.parse(typeof weekly.resetTime === 'string' ? weekly.resetTime : '');
-  if (!Number.isFinite(resetMs)) {
-    return unavailable({ ...base, remainingFraction, usedFraction, bucketId: weekly.id || weekly.bucketId || '' }, 'no-reset-time');
-  }
+  const parsedReset = weekly ? Date.parse(typeof weekly.resetTime === 'string' ? weekly.resetTime : '') : NaN;
+  const resetMs = Number.isFinite(parsedReset) ? parsedReset : null;
+  const cycleStart = resetMs === null ? null : resetMs - WEEK_MS;
 
-  const cycleStart = resetMs - WEEK_MS;
-  const summary = summarizeLocalUsage(calls, { now, dayStart, cycleStart, group: 'gemini' });
+  const summary = summarizeLocalUsage(calls, { now, dayStart, weekStart, cycleStart, group: 'gemini' });
   const withUsage = {
     ...base,
     ok: true,
-    bucketId: weekly.id || weekly.bucketId || '',
+    bucketId,
     remainingFraction,
     usedFraction,
     resetAt: iso(resetMs),
     cycleStart: iso(cycleStart),
     today: summary.today,
+    week: summary.week,
     cycle: summary.cycle,
     pricedCalls: summary.pricedCalls,
     unpricedCalls: summary.unpricedCalls,
   };
 
-  if (usedFraction === null) return unavailable(withUsage, 'no-fraction');
-  if (resetMs <= now) return unavailable(withUsage, 'reset-pending');
-  if (usedFraction < MIN_CAP_USED) return unavailable(withUsage, 'usage-too-low');
-  if (!(summary.cycle.costUsd > 0)) return unavailable(withUsage, 'no-local-week-usage');
+  // A current-cycle estimate is only trusted when the official used share is
+  // large enough, the reset is still ahead, and local calls explain some of it.
+  const cycleCapOk =
+    quotaOk &&
+    Boolean(weekly) &&
+    usedFraction !== null &&
+    usedFraction >= MIN_CAP_USED &&
+    resetMs !== null &&
+    resetMs > now &&
+    summary.cycle.costUsd > 0;
 
-  const capUsd = summary.cycle.costUsd / usedFraction;
-  return {
-    ...withUsage,
-    estimated: true,
-    reason: null,
-    capUsd,
-    rough: usedFraction < ROUGH_CAP_USED,
-    todayShare: summary.today.costUsd / capUsd,
-    weekShare: summary.cycle.costUsd / capUsd,
-  };
+  let capUsd = null;
+  let capSource = null;
+  let rough = false;
+  if (cycleCapOk) {
+    capUsd = summary.cycle.costUsd / usedFraction;
+    capSource = 'cycle';
+    rough = usedFraction < ROUGH_CAP_USED;
+  } else if (knownCap && Number.isFinite(knownCap.usd) && knownCap.usd > 0) {
+    capUsd = knownCap.usd;
+    capSource = 'saved';
+    rough = Boolean(knownCap.rough);
+  }
+
+  if (capUsd !== null) {
+    return {
+      ...withUsage,
+      ok: true,
+      estimated: true,
+      reason: null,
+      capUsd,
+      capSource,
+      rough,
+      todayShare: summary.today.costUsd / capUsd,
+      weekShare: summary.week.costUsd / capUsd,
+    };
+  }
+
+  let reason = 'no-cap-yet';
+  if (!quotaOk) reason = 'no-quota';
+  else if (!weekly) reason = 'no-weekly-bucket';
+  else if (resetMs === null) reason = 'no-reset-time';
+  else if (usedFraction === null) reason = 'no-fraction';
+  else if (resetMs <= now) reason = 'reset-pending';
+  else if (usedFraction < MIN_CAP_USED) reason = 'usage-too-low';
+  else if (!(summary.cycle.costUsd > 0)) reason = 'no-local-week-usage';
+  return unavailable(withUsage, reason);
 }
