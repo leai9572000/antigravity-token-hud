@@ -25,6 +25,7 @@ export const ROUGH_CAP_USED = 0.05;
 export const MIN_DELTA_CAP_USED = 0.003;
 export const ROUGH_DELTA_CAP_USED = 0.02;
 export const SETTLE_MS = 6 * 60 * 1000;
+export const PROVISIONAL_TICK_MIN_MS = 60 * 1000;
 export const MIN_STEP_USED = 0.002;
 const PRIOR_5H_GRACE_MS = 5 * 60 * 1000;
 const INCOMPLETE_GAP_USED = 0.02;
@@ -346,10 +347,17 @@ export function updateCycleTracker(prev, obs) {
   // Official quota ticked upward by >= MIN_STEP_USED.
   const deltaCostUsd = Math.max(0, cycleCostUsd - last.costUsd);
   let otherDevice = Boolean(prev.otherDevice);
+  const lastAtMs = typeof last.at === 'string' ? Date.parse(last.at) : NaN;
+  const elapsedMs = Number.isFinite(lastAtMs) ? now - lastAtMs : 0;
   if (deltaCostUsd <= 0) {
     otherDevice = true;
   } else if (last.settled) {
     samples.push({ deltaUsed, deltaCostUsd, at: iso(now) });
+    if (samples.length > MAX_TRACKER_SAMPLES) samples.splice(0, samples.length - MAX_TRACKER_SAMPLES);
+  } else if (elapsedMs >= PROVISIONAL_TICK_MIN_MS) {
+    // Allow a meaningful first tick (>= 1 min after boot) to provide an immediate
+    // provisional rough estimate; it is automatically replaced once settled samples arrive.
+    samples.push({ deltaUsed, deltaCostUsd, provisional: true, at: iso(now) });
     if (samples.length > MAX_TRACKER_SAMPLES) samples.splice(0, samples.length - MAX_TRACKER_SAMPLES);
   }
 
@@ -373,23 +381,14 @@ export function updateCycleTracker(prev, obs) {
  * mixed-device intervals while summing the kept steps cancels server-side
  * billing-boundary lag.
  */
-export function estimateDeltaCap(tracker) {
-  const raw = tracker && Array.isArray(tracker.samples) ? tracker.samples : [];
-  const valid = [];
-  for (const s of raw) {
-    if (!s || !Number.isFinite(s.deltaUsed) || s.deltaUsed <= 0 || !Number.isFinite(s.deltaCostUsd) || s.deltaCostUsd <= 0) {
-      continue;
-    }
-    valid.push({ deltaUsed: s.deltaUsed, deltaCostUsd: s.deltaCostUsd, rate: s.deltaCostUsd / s.deltaUsed });
-  }
+function aggregateDeltaSamples(valid, forceRough = false) {
   if (valid.length === 0) return null;
-
-  valid.sort((a, b) => a.rate - b.rate);
-  const totalWeight = valid.reduce((sum, s) => sum + s.deltaUsed, 0);
+  const sorted = valid.slice().sort((a, b) => a.rate - b.rate);
+  const totalWeight = sorted.reduce((sum, s) => sum + s.deltaUsed, 0);
   const targetWeight = totalWeight * 0.75;
   let cum = 0;
-  let p75 = valid[valid.length - 1].rate;
-  for (const s of valid) {
+  let p75 = sorted[sorted.length - 1].rate;
+  for (const s of sorted) {
     cum += s.deltaUsed;
     if (cum >= targetWeight) {
       p75 = s.rate;
@@ -398,7 +397,7 @@ export function estimateDeltaCap(tracker) {
   }
 
   const floorRate = p75 * 0.5;
-  const kept = valid.filter((s) => s.rate >= floorRate);
+  const kept = sorted.filter((s) => s.rate >= floorRate);
   const totalDeltaUsed = kept.reduce((sum, s) => sum + s.deltaUsed, 0);
   const totalDeltaCostUsd = kept.reduce((sum, s) => sum + s.deltaCostUsd, 0);
   if (totalDeltaUsed < MIN_DELTA_CAP_USED || !(totalDeltaCostUsd > 0)) {
@@ -414,11 +413,30 @@ export function estimateDeltaCap(tracker) {
   return {
     ready: true,
     capUsd: totalDeltaCostUsd / totalDeltaUsed,
-    rough: totalDeltaUsed < ROUGH_DELTA_CAP_USED,
+    rough: forceRough || totalDeltaUsed < ROUGH_DELTA_CAP_USED,
     totalDeltaUsed,
     totalDeltaCostUsd,
     sampleCount: kept.length,
   };
+}
+
+export function estimateDeltaCap(tracker) {
+  const raw = tracker && Array.isArray(tracker.samples) ? tracker.samples : [];
+  const settled = [];
+  const all = [];
+  for (const s of raw) {
+    if (!s || !Number.isFinite(s.deltaUsed) || s.deltaUsed <= 0 || !Number.isFinite(s.deltaCostUsd) || s.deltaCostUsd <= 0) {
+      continue;
+    }
+    const item = { deltaUsed: s.deltaUsed, deltaCostUsd: s.deltaCostUsd, rate: s.deltaCostUsd / s.deltaUsed };
+    all.push(item);
+    if (!s.provisional) settled.push(item);
+  }
+  if (all.length === 0) return null;
+
+  const settledEst = aggregateDeltaSamples(settled, false);
+  if (settledEst && settledEst.ready) return settledEst;
+  return aggregateDeltaSamples(all, true);
 }
 
 /**

@@ -603,3 +603,48 @@ test('quiet startup settles tracker immediately without discarding the first quo
   assert.equal(est.ready, true);
   assert.ok(Math.abs(est.capUsd - 40) < 1e-9);
 });
+
+test('meaningful first tick after mid-chat startup gives a provisional rough cap, then retires once settled samples arrive', () => {
+  const resetAt = '2027-01-04T01:22:51.000Z';
+  const t0 = Date.parse('2026-12-29T13:13:56Z');
+  let res = updateCycleTracker(null, {
+    resetAt,
+    usedFraction: 0.2455,
+    cycleCostUsd: 2.49,
+    lastCallAt: t0 - 20_000,
+    fetchedAt: t0,
+    now: t0,
+  });
+  assert.equal(res.tracker.last.settled, false);
+
+  // First tick arrives 4.5 minutes later with real local spend -> provisional rough cap immediately available.
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.2602,
+    cycleCostUsd: 3.225,
+    lastCallAt: t0 + 260_000,
+    fetchedAt: t0 + 270_000,
+    now: t0 + 270_000,
+  });
+  assert.equal(res.tracker.last.settled, true);
+  assert.equal(res.tracker.samples.length, 1);
+  assert.equal(res.tracker.samples[0].provisional, true);
+  let est = estimateDeltaCap(res.tracker);
+  assert.equal(est.ready, true);
+  assert.equal(est.rough, true);
+  assert.ok(Math.abs(est.capUsd - 50) < 1e-9);
+
+  // Second tick (strictly settled) arrives -> supersedes the provisional sample cleanly.
+  res = updateCycleTracker(res.tracker, {
+    resetAt,
+    usedFraction: 0.2702,
+    cycleCostUsd: 4.225,
+    lastCallAt: t0 + 580_000,
+    fetchedAt: t0 + 600_000,
+    now: t0 + 600_000,
+  });
+  est = estimateDeltaCap(res.tracker);
+  assert.equal(est.ready, true);
+  assert.equal(est.sampleCount, 1);
+  assert.ok(Math.abs(est.capUsd - 100) < 1e-9);
+});

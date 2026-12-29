@@ -4,7 +4,7 @@
 
 > 社区插件，非 Google 官方出品。仅支持 Antigravity App 的**全局**插件（右侧辅助栏）。
 >
-> **状态**：v0.2.2 · 已在 macOS 与 Windows 11 / Antigravity App 实测。
+> **状态**：v0.2.3 · 已在 macOS 与 Windows 11 / Antigravity App 实测。
 
 一个给 Google Antigravity 桌面 App 用的**只读**插件：在右侧辅助栏（Auxiliary Pane）实时显示当前对话的：
 

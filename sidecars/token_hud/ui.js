@@ -198,7 +198,7 @@
   }
 
   const USAGE_HINT = '今日按自然日、本周按自然周累计；额度重置不清零。清理对话记录后，额度计算会不准确。';
-  const INCOMPLETE_HINT = '检测到本周期含其它设备用量或历史记录缺失，已停用整周期反推，正在等待本机用量变化完成增量校准。';
+  const INCOMPLETE_HINT = '本机今日/本周独立累计；检测到本周期含其它设备用量或历史缺失，等待本机触发一次额度刷新即可校准周额度。';
 
   function usageReason(reason) {
     switch (reason) {
@@ -217,7 +217,7 @@
       case 'no-local-week-usage':
         return '本机本周暂无记录';
       case 'incomplete-local-history':
-        return '等待本机增量校准';
+        return '等待首次额度刷新';
       case 'no-cap-yet':
         return '还没有可用的周额度估算';
       default:
@@ -237,15 +237,21 @@
     const weekSub = $('usage-week-sub');
 
     note.textContent = info.reason === 'incomplete-local-history' ? INCOMPLETE_HINT : USAGE_HINT;
-    note.title = '今日按自然日、本周按周一至今累计，不随额度重置清零；按本机对话记录折算 API 等值花费估算，多设备共用账号或清理对话记录时会自动切换为本机增量校准。';
+    note.title = '今日按自然日、本周按周一至今累计，仅统计本机对话记录、不随额度重置清零；多设备共用账号时会自动按本机增量校准周额度。';
+
+    const todayCostText = typeof today.costUsd === 'number' && Number.isFinite(today.costUsd) ? `本机 ${fmtUsd(today.costUsd)}` : '—';
+    const weekCostText = typeof week.costUsd === 'number' && Number.isFinite(week.costUsd) ? `本机 ${fmtUsd(week.costUsd)}` : '—';
 
     const estimated = info.estimated === true && typeof info.capUsd === 'number' && Number.isFinite(info.capUsd);
     if (!estimated) {
-      stamp.textContent = '—';
+      stamp.textContent = info.reason === 'incomplete-local-history' ? '等待首次额度刷新' : '—';
       todayPct.textContent = '—';
       weekPct.textContent = '—';
-      todaySub.textContent = typeof today.costUsd === 'number' && today.costUsd > 0 ? `本机 ${fmtUsd(today.costUsd)}` : '—';
-      weekSub.textContent = usageReason(info.reason);
+      todaySub.textContent = todayCostText;
+      weekSub.textContent = week.costUsd > 0 ? weekCostText : usageReason(info.reason);
+      if (info.reason && info.reason !== 'incomplete-local-history') {
+        note.textContent = `${usageReason(info.reason)}。${USAGE_HINT}`;
+      }
       return;
     }
 
@@ -258,8 +264,8 @@
     stamp.textContent = `周额度 ≈ ${fmtUsd(info.capUsd)}${sourceNote}${info.rough ? ' · 粗估' : ''}`;
     todayPct.textContent = sharePct(info.todayShare);
     weekPct.textContent = sharePct(info.weekShare);
-    todaySub.textContent = `本机 ${fmtUsd(today.costUsd)}`;
-    weekSub.textContent = `本机 ${fmtUsd(week.costUsd)}`;
+    todaySub.textContent = todayCostText;
+    weekSub.textContent = weekCostText;
   }
 
   function render(data) {
