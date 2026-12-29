@@ -231,6 +231,66 @@ test('uses the saved cap when the quota endpoint is temporarily unavailable', ()
   assert.ok(Math.abs(out.weekShare - 0.4) < 1e-9);
 });
 
+test('keeps a calibrated saved cap while the fresh cycle is still rough (<5%)', () => {
+  const now = Date.parse('2026-12-30T12:00:00Z');
+  const dayStart = Date.parse('2026-12-30T00:00:00Z');
+  const weekStart = Date.parse('2026-12-28T00:00:00Z');
+  const calls = [
+    { at: Date.parse('2026-12-30T10:00:00Z'), group: 'gemini', inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, costUsd: 3 },
+  ];
+  const roughQuota = {
+    ok: true,
+    gemini: {
+      buckets: [{ window: 'weekly', id: 'gemini-weekly', remainingFraction: 0.98, resetTime: '2027-01-06T00:00:00Z' }],
+    },
+  };
+
+  // With a non-rough saved cap, do not replace it with the noisy 2% rough cycle estimate.
+  let out = buildLocalQuotaUsage({
+    quota: roughQuota,
+    calls,
+    now,
+    dayStart,
+    weekStart,
+    knownCap: { usd: 100, rough: false },
+  });
+  assert.equal(out.capSource, 'saved');
+  assert.equal(out.rough, false);
+  assert.ok(Math.abs(out.capUsd - 100) < 1e-9);
+
+  // If the saved cap itself was rough, allow the new cycle to update it.
+  out = buildLocalQuotaUsage({
+    quota: roughQuota,
+    calls,
+    now,
+    dayStart,
+    weekStart,
+    knownCap: { usd: 100, rough: true },
+  });
+  assert.equal(out.capSource, 'cycle');
+  assert.equal(out.rough, true);
+  assert.ok(Math.abs(out.capUsd - 150) < 1e-9);
+
+  // Once official usage reaches >= 5%, recalibrate from the live cycle.
+  const solidQuota = {
+    ok: true,
+    gemini: {
+      buckets: [{ window: 'weekly', id: 'gemini-weekly', remainingFraction: 0.94, resetTime: '2027-01-06T00:00:00Z' }],
+    },
+  };
+  out = buildLocalQuotaUsage({
+    quota: solidQuota,
+    calls,
+    now,
+    dayStart,
+    weekStart,
+    knownCap: { usd: 100, rough: false },
+  });
+  assert.equal(out.capSource, 'cycle');
+  assert.equal(out.rough, false);
+  assert.ok(Math.abs(out.capUsd - 50) < 1e-9);
+});
+
 test('reports unavailable reasons instead of guessing', () => {
   const now = Date.parse('2026-12-28T12:00:00Z');
   const dayStart = Date.parse('2026-12-27T16:00:00Z');

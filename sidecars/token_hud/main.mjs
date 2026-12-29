@@ -11,9 +11,9 @@
  * no persistent secrets. Only a tiny weekly-quota cap cache is written into
  * the sidecar's own data directory. The CSRF token stays in memory only.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { summarizeTranscriptText } from './stats.mjs';
@@ -41,7 +41,16 @@ function appDataDirs() {
 
   const found = new Set();
   const add = (dir) => {
-    if (typeof dir === 'string' && dir && existsSync(join(dir, 'brain'))) found.add(dir);
+    if (typeof dir !== 'string' || !dir) return;
+    const resolved = resolve(dir);
+    if (!existsSync(join(resolved, 'brain'))) return;
+    let canonical = resolved;
+    try {
+      canonical = realpathSync(resolved);
+    } catch {
+      /* fall back to resolved path */
+    }
+    found.add(canonical);
   };
 
   add(process.env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR);
@@ -312,6 +321,7 @@ function rememberQuotaCap(local) {
   const state = loadQuotaCapState();
   const id = local.bucketId || 'gemini-weekly';
   const previous = state.caps[id];
+  if (previous && Number.isFinite(previous.capUsd) && previous.capUsd > 0 && !previous.rough && local.rough) return;
   const changed =
     !previous ||
     !Number.isFinite(previous.capUsd) ||

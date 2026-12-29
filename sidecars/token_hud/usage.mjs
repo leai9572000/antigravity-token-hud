@@ -276,14 +276,17 @@ export function buildLocalQuotaUsage({
     resetMs > now &&
     summary.cycle.costUsd > 0;
 
+  const hasKnownCap = Boolean(knownCap && Number.isFinite(knownCap.usd) && knownCap.usd > 0);
+  const cycleRough = usedFraction !== null && usedFraction < ROUGH_CAP_USED;
+
   let capUsd = null;
   let capSource = null;
   let rough = false;
-  if (cycleCapOk) {
+  if (cycleCapOk && !(cycleRough && hasKnownCap && !knownCap.rough)) {
     capUsd = summary.cycle.costUsd / usedFraction;
     capSource = 'cycle';
-    rough = usedFraction < ROUGH_CAP_USED;
-  } else if (knownCap && Number.isFinite(knownCap.usd) && knownCap.usd > 0) {
+    rough = cycleRough;
+  } else if (hasKnownCap) {
     capUsd = knownCap.usd;
     capSource = 'saved';
     rough = Boolean(knownCap.rough);
