@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-token-hud",
   "displayName": "Token HUD · 缓存、速度与额度",
-  "version": "0.1.0",
-  "description": "Read-only Antigravity sidecar: live output speed, token usage, prompt-cache hit rate, context occupancy, and Gemini pool 5-hour / weekly quota, read from the local transcript and Antigravity's local RPC.",
+  "version": "0.2.0",
+  "description": "Read-only Antigravity sidecar: live output speed, token usage, prompt-cache hit rate, context occupancy, Gemini pool 5-hour / weekly quota, and local device usage as a share of the weekly quota, read from the local transcript and Antigravity's local RPC.",
   "author": {
     "name": "leai9572000",
     "url": "https://github.com/leai9572000"

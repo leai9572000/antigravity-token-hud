@@ -51,6 +51,17 @@
     return `${(Math.max(0, Math.min(1, fraction)) * 100).toFixed(digits)}%`;
   }
 
+  function sharePct(fraction) {
+    if (typeof fraction !== 'number' || !Number.isFinite(fraction)) return '—';
+    return `${(Math.max(0, fraction) * 100).toFixed(1)}%`;
+  }
+
+  function fmtUsd(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
+    if (n > 0 && n < 0.01) return '<$0.01';
+    return `$${n.toFixed(2)}`;
+  }
+
   function clamp01(value) {
     return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
   }
@@ -186,6 +197,60 @@
     }
   }
 
+  const USAGE_HINT = '按本机对话记录估算；清理对话记录后，额度计算会不准确。';
+
+  function usageReason(reason) {
+    switch (reason) {
+      case 'no-quota':
+        return '额度暂时读不到';
+      case 'no-weekly-bucket':
+        return '没有读到 Gemini 每周额度';
+      case 'no-reset-time':
+        return '周额度重置时间未知';
+      case 'no-fraction':
+        return '周额度余量未知';
+      case 'reset-pending':
+        return '周额度刷新中，稍后重试';
+      case 'usage-too-low':
+        return '本周官方已用不足 1%';
+      case 'no-local-week-usage':
+        return '本机本周暂无记录';
+      default:
+        return '暂时无法估算';
+    }
+  }
+
+  function renderLocalQuota(localQuota) {
+    const info = localQuota || {};
+    const note = $('usage-quota-note');
+    const stamp = $('usage-quota-stamp');
+    const today = info.today || {};
+    const cycle = info.cycle || {};
+    const todayPct = $('usage-today-pct');
+    const weekPct = $('usage-week-pct');
+    const todaySub = $('usage-today-sub');
+    const weekSub = $('usage-week-sub');
+
+    note.textContent = USAGE_HINT;
+    note.title = '根据本机对话记录折算 API 等值花费后估算；清理对话记录或使用其它设备时会有偏差。';
+
+    const estimated = info.estimated === true && typeof info.capUsd === 'number' && Number.isFinite(info.capUsd);
+    if (!estimated) {
+      stamp.textContent = '—';
+      todayPct.textContent = '—';
+      weekPct.textContent = '—';
+      todaySub.textContent = typeof today.costUsd === 'number' && today.costUsd > 0 ? `本机 ${fmtUsd(today.costUsd)}` : '—';
+      weekSub.textContent = usageReason(info.reason);
+      return;
+    }
+
+    stamp.textContent = `周额度 ≈ ${fmtUsd(info.capUsd)}${info.rough ? ' · 粗估' : ''}`;
+    todayPct.textContent = sharePct(info.todayShare);
+    weekPct.textContent = sharePct(info.weekShare);
+    todaySub.textContent = `本机 ${fmtUsd(today.costUsd)}`;
+    weekSub.textContent = `本机 ${fmtUsd(cycle.costUsd)}`;
+  }
+
   function render(data) {
     if (!data || data.ok !== true) {
       showEmpty('暂时读不到数据', '稍后会自动重试。');
@@ -193,6 +258,7 @@
     }
 
     renderQuota(data.quota);
+    renderLocalQuota(data.localQuota);
 
     if (!data.found) {
       showEmpty('还没有可读取的会话', data.message || '在 Antigravity 里开始一轮对话后，这里会出现数据。');

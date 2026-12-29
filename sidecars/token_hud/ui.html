@@ -85,6 +85,30 @@
         <div id="quota-note" class="note"></div>
       </section>
 
+      <section class="card usage-quota" aria-label="本机用量占周额度">
+        <div class="section-head">
+          <span class="eyebrow">本机用量 / 周额度</span>
+          <span id="usage-quota-stamp" class="mini">—</span>
+        </div>
+        <div class="usage-grid">
+          <div class="usage-cell">
+            <div class="label">今日</div>
+            <div class="usage-value"><span id="usage-today-pct">—</span><span class="unit">占周额度</span></div>
+            <div id="usage-today-sub" class="sub">—</div>
+          </div>
+          <div class="usage-cell">
+            <div class="label">本周累计</div>
+            <div class="usage-value"><span id="usage-week-pct">—</span><span class="unit">占周额度</span></div>
+            <div id="usage-week-sub" class="sub">—</div>
+          </div>
+        </div>
+        <div
+          id="usage-quota-note"
+          class="note usage-note"
+          title="根据本机对话记录折算 API 等值花费后估算；清理对话记录或使用其它设备时会有偏差。"
+        >按本机对话记录估算；清理对话记录后，额度计算会不准确。</div>
+      </section>
+
       <div class="foot">
         <span id="session" class="mono" title="">会话 —</span>
         <span id="updated">—</span>

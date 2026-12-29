@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { summarizeTranscriptText } from './stats.mjs';
 import { mapQuota, rpcJson, streamContextWindowUsage } from './rpc.mjs';
+import { buildLocalQuotaUsage, parseUsageTranscriptText } from './usage.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONVERSATION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
@@ -200,6 +201,74 @@ async function getContextMax(conversationId, model) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Local usage across every conversation, for the weekly-quota comparison    */
+/* ------------------------------------------------------------------------- */
+
+const USAGE_TTL_MS = 15_000;
+const usageFilesCache = new Map(); // file path -> { key, calls }
+const usageCache = { at: 0, dirsKey: '', calls: [] };
+
+function usageTranscriptFiles() {
+  const files = [];
+  for (const appData of appDataDirs()) {
+    const brain = join(appData, 'brain');
+    let entries;
+    try {
+      entries = readdirSync(brain, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !CONVERSATION_RE.test(entry.name)) continue;
+      const file = join(brain, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+      let info;
+      try {
+        info = statSync(file);
+      } catch {
+        continue;
+      }
+      if (!info.isFile()) continue;
+      files.push({ file, key: `${info.size}:${info.mtimeMs}` });
+    }
+  }
+  return files;
+}
+
+function readLocalUsageCalls(now = Date.now()) {
+  const dirsKey = appDataDirs().join('\0');
+  if (usageCache.dirsKey === dirsKey && now - usageCache.at < USAGE_TTL_MS) return usageCache.calls;
+
+  const live = new Set();
+  const calls = [];
+  for (const { file, key } of usageTranscriptFiles()) {
+    live.add(file);
+    let entry = usageFilesCache.get(file);
+    if (!entry || entry.key !== key) {
+      let text;
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch {
+        continue;
+      }
+      entry = { key, calls: parseUsageTranscriptText(text).calls };
+      usageFilesCache.set(file, entry);
+    }
+    for (const call of entry.calls) calls.push(call);
+  }
+  for (const file of usageFilesCache.keys()) {
+    if (!live.has(file)) usageFilesCache.delete(file);
+  }
+  usageCache.at = now;
+  usageCache.dirsKey = dirsKey;
+  usageCache.calls = calls;
+  return calls;
+}
+
+function getLocalQuotaUsage(quota, now = Date.now()) {
+  return buildLocalQuotaUsage({ quota, calls: readLocalUsageCalls(now), now });
+}
+
+/* ------------------------------------------------------------------------- */
 /* Web UI + API                                                              */
 /* ------------------------------------------------------------------------- */
 
@@ -217,6 +286,7 @@ app.api('/api/stats', async (data) => {
   const explicit = normalizeConversationId(data && data.conversationId);
   const conversationId = explicit || normalizeConversationId(app.config.conversationId) || latestConversationId();
   const quota = await getQuota();
+  const localQuota = getLocalQuotaUsage(quota);
 
   if (!conversationId) {
     return {
@@ -224,6 +294,7 @@ app.api('/api/stats', async (data) => {
       found: false,
       conversationId: null,
       quota,
+      localQuota,
       generatedAt: new Date().toISOString(),
       message: '还没有可读取的会话记录。',
     };
@@ -236,6 +307,7 @@ app.api('/api/stats', async (data) => {
       found: false,
       conversationId,
       quota,
+      localQuota,
       generatedAt: new Date().toISOString(),
       message: '这个会话暂时没有 transcript 记录。',
     };
@@ -260,6 +332,7 @@ app.api('/api/stats', async (data) => {
       usedFraction: usedTokens !== null && maxTokens ? Math.min(1, usedTokens / maxTokens) : null,
     },
     quota,
+    localQuota,
     generatedAt: new Date().toISOString(),
   };
 }, 'GET');

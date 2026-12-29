@@ -318,6 +318,37 @@ body {
 #quota-note { margin-top: 4px; line-height: 1.45; }
 #quota-note.error { color: var(--h-bad); }
 
+.usage-quota { margin-bottom: 8px; }
+
+.usage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.usage-cell {
+  min-width: 0;
+  padding: 8px 10px 9px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--h-fg) 4%, transparent);
+}
+
+.usage-value {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px;
+  font-size: 20px;
+  font-weight: 680;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-value .unit { font-size: 10px; }
+.usage-cell .sub { margin-top: 3px; }
+.usage-note { margin-top: 7px; line-height: 1.45; }
+
 .foot {
   display: flex;
   justify-content: space-between;
@@ -351,6 +382,8 @@ body {
   .grid { gap: 6px; }
   .metric { padding: 8px 9px; }
   .value { font-size: 19px; }
+  .usage-cell { padding: 7px 8px 8px; }
+  .usage-value { font-size: 18px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
